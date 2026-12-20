@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:marisma/src/parsers/coin_parser.dart';
 import 'package:marisma/src/tools/write_orm_writeable.dart';
@@ -187,33 +188,40 @@ class BlockFeeder {
               await _didChainReorg(
                       blockNumber: currentBlockNumber, reorgDepth: 21) ==
                   false) {
-            List<Future<void>> futures = [];
-            int parsedBlocks = 0;
-
-            for (var i = 0; i < 15; i++) {
-              //parse up to 15 blocks in parallel
-              if (currentBlockNumber + i <= _heightInClient) {
-                parsedBlocks++;
-
-                futures.add(() async {
-                  final parsed = await coinParser.parseBlock(
-                    currentBlockNumber + i,
-                  );
-                  await writeOrmWriteable(_surrealORM, parsed);
-                  await _surrealORM.createBlock(parsed.block);
-                }());
-              }
-            }
+            //parse up to 15 blocks in parallel
+            final batchSize = min(15, _heightInClient - currentBlockNumber + 1);
+            final syncCompleted = await _surrealORM.checkInitialSyncCompleted();
 
             try {
-              await Future.wait(futures);
+              if (syncCompleted) {
+                //write in order, see writeOrmWriteable
+                final parsedList = await Future.wait([
+                  for (var i = 0; i < batchSize; i++)
+                    coinParser.parseBlock(currentBlockNumber + i),
+                ]);
+                for (final parsed in parsedList) {
+                  await writeOrmWriteable(_surrealORM, parsed);
+                  await _surrealORM.createBlock(parsed.block);
+                }
+              } else {
+                await Future.wait([
+                  for (var i = 0; i < batchSize; i++)
+                    () async {
+                      final parsed =
+                          await coinParser.parseBlock(currentBlockNumber + i);
+                      await writeOrmWriteable(_surrealORM, parsed,
+                          parallel: true);
+                      await _surrealORM.createBlock(parsed.block);
+                    }(),
+                ]);
+              }
             } catch (e) {
               _logger.e('error parsing blocks: ${e.toString()}');
               rethrow;
             }
 
             //update _heightInSurrealDB if everything went normally
-            await _surrealORM.updateBlockHeight(parsedBlocks);
+            await _surrealORM.updateBlockHeight(batchSize);
             _heightInSurrealDB = await _surrealORM.getHeightInSurrealDB();
           }
 
